@@ -2,7 +2,7 @@
 **Candidate Name:** Karthikeyan Kakkuchiraputhenpurayil Sushimon
 **Institution & Roll Identifier:** VIT Vellore | 23BCE2159
 **GitHub Repository Link:** https://github.com/KarthikeyanKS00747/yubi-challenge-23BCE2159
-**Target Commit Hash:** [SHA]
+**Target Commit Hash:** ad9c2ec3f528af068cdd0293959ee87c76ae46e2
 
 ### 1. Problem Definition
 Most Indian corporate bonds rarely or never trade, yet need a fair value today **and an honest range**: "90%" must contain the truth 90% of the time.
