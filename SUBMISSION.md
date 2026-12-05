@@ -2,7 +2,7 @@
 **Candidate Name:** Karthikeyan Kakkuchiraputhenpurayil Sushimon
 **Institution & Roll Identifier:** VIT Vellore | 23BCE2159
 **GitHub Repository Link:** https://github.com/KarthikeyanKS00747/illiquid-bond-valuation
-**Target Commit Hash:** [SHA]
+**Target Commit Hash:** 4e2e5f2bc9df5ae41ada9bf27d2ab393fa4f13c3
 
 ### 1. Problem Definition
 Most Indian corporate bonds rarely or never trade, yet need a fair value today **and an honest range**: "90%" must contain the truth 90% of the time.
