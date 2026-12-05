@@ -2,7 +2,7 @@
 
 **Problem 2: Illiquid Asset Valuation & Uncertainty Calibration.**
 
-For every bond, including bonds that have never traded, `yubival` outputs a fair clean price and a 90% band. The band is calibrated, so it contains the true value about 90% of the time. Coverage was tested on 10 seeds × 7 stress scenarios: overall coverage is **88–91%** in every scenario, and pricing error is **4–7× smaller than matrix pricing**. On **real NSE prints** (Sep–Dec 2026, walk-forward), the error is 8% lower than last-print pricing and 4× lower than matrix pricing. See [SUBMISSION.md](SUBMISSION.md) for the write-up and [reports/](reports/) for the results.
+For every bond, including bonds that have never traded, `yubival` outputs a fair clean price and a 90% band. The band is calibrated, so it contains the true value about 90% of the time. Coverage was tested on 10 seeds × 7 stress scenarios: overall coverage is **89–91%** in every scenario, and pricing error is **4–7× smaller than matrix pricing**. On **real NSE prints** (Sep–Dec 2026, walk-forward), 89.2% of next-day prints land inside the 90% band, and the error is 11% lower than last-print pricing and 4.5× lower than matrix pricing. See [SUBMISSION.md](SUBMISSION.md) for the write-up and [reports/](reports/) for the results.
 
 ## One-command run
 
@@ -16,7 +16,7 @@ If `make` is not available, run the two Docker commands shown in the comment. Wi
 
 | command | what it does |
 |---|---|
-| `make test` | run the 70 tests inside the image (unit, parity, property, invariant, statistical, real data) |
+| `make test` | run the 74 tests inside the image (unit, parity, property, invariant, statistical, real data) |
 | `make study` | multi-seed coverage study (10 seeds × 7 scenarios), written to `reports/study.md` |
 | `make bench` | pricing/solver throughput, end-to-end fit, quote latency p50/p99, 1×-vs-3× scaling |
 | `docker run --rm yubival:1.0.0 realdata` | only the real-data walk-forward backtest, written to `reports/realdata.md` |
@@ -39,16 +39,20 @@ To keep the outputs, mount `reports/`: `docker run --rm -v $PWD/reports:/app/rep
 
 | | prints | coverage | MAE model | MAE last print | MAE matrix |
 |---|---:|---:|---:|---:|---:|
-| all | 1,698 | 97.1% | 27.0bp | 29.5 | 120.4 |
-| own print ≤ 2 days old | 1,182 | 98.1% | 19.5 | 20.3 | 129.7 |
-| own print > 10 days old | 176 | 92.6% | 48.5 | 49.2 | 96.0 |
-| issuer only | 75 | 94.7% | 79.1 | 109.8 | 109.8 |
+| all | 1,698 | 89.2% | 26.4bp | 29.7 | 120.0 |
+| own print 1–2 days old | 1,180 | 89.5% | 18.8 | 19.6 | |
+| own print 3–9 days old | 262 | 90.1% | 26.0 | 33.1 | |
+| own print 10+ days old | 174 | 89.1% | 45.2 | 49.0 | |
+| issuer only | 75 | 86.7% | 82.2 | 109.4 | 109.4 |
+
+The median 90% band is 101 bp wide.
 
 Findings and limitations:
-- **The curve needed pooling.** NSE's G-sec slice is thin (about 8 government bonds a day), and a fresh daily curve fit jitters by 20–40 bp. The curve therefore pools 20 days of quotes, each carried forward at constant yield. The window was chosen by minimising the common day-to-day jitter of corporate spreads: 31 bp unpooled, 7 bp pooled.
+- **Calibrated by rolling origin.** The next-print band is calibrated the way it is used. The model is refitted as of each of the last 5 days and predicts that day's actual prints, so the scores include real market moves, which the in-sample hold-out cannot see. The scores are split by the age of the bond's last print, and coverage is now about 90% at every age.
+- **Factor selection by prediction, not likelihood.** The same rolling-origin errors choose the factor set. On NSE data, in-sample REML strongly preferred the Duration-Times-Spread factor, because the near-collinear parallel and DTS factors soaked up bond-specific drift. Next-day error was 6.5% worse with it, and bands were 3× wider. On the synthetic scenarios the full model is kept. A smaller factor set is chosen only for a ≥ 2% gain.
+- **The curve needed robust pooling.** NSE's G-sec slice is thin (about 8 government bonds a day) and contains off-market prints: the same bond can print 80 bp away from its neighbouring days. Each bond's quote is therefore its median yield over 20 trading days, carried to the valuation date. This cut the common day-to-day jitter of corporate spreads from 31 bp (daily fit) to 5.5 bp.
 - **No ratings or issue sizes.** NSE publishes neither, so every bond gets one placeholder rating, and the rating-tilt factor is switched off automatically in that case.
-- **Bands are conservative.** They are widest for bonds that printed very recently, because the band does not yet condition on print age. A Mondrian stratum by age is the next step.
-- **One unstable day.** A curve jump made the recent-regime volatility multiplier spike once. It needs a shrinkage prior.
+- **Single days still swing** (70–96%), because a day's market move is one draw shared by every print that day.
 
 ## Architecture and execution flow
 
@@ -58,6 +62,10 @@ Findings and limitations:
                       ▼
  1 curve.fit_nss            NSS risk-free curve per market day (warm-started, analytic Jacobian)
  2 pricing                  every print → Z-spread over that day's curve  (rates removed exactly)
+                      │
+                      ▼  engine.select_factors  (rolling origin: refit as of each of the last
+                         5 days, predict that day's prints; keep the factor set that predicts
+                         best; the same scores calibrate the next-print band)
                       │
                       ▼  engine.fit_core  (2 passes: robust re-screen of outlier prints)
  3 statespace.fit_factors   3 random-walk market factors: parallel + DTS + rating tilt;
@@ -73,7 +81,8 @@ Findings and limitations:
  7 conformal                cross-fitted Mondrian conformal by information class
                             (hide the last print | the whole bond | the whole issuer),
                             print noise deconvolved by quadrature, κ ≥ 1
- 8 engine.assemble          spread band (conformal ⊕ common roll error) → price band via the
+ 8 engine.assemble          fair-value band (conformal ⊕ common roll error) and next-print band
+                            (rolling-origin conformal, by print age) → price band via the
                             monotone price(spread) map → valuations CSV
 ```
 
@@ -118,3 +127,4 @@ Findings and limitations:
 | `test_engine_invariants.py` | band ordering; information ordering; determinism; order invariance; rate-shock neutrality; fat-finger screening; unseen inputs; matured bonds; sparse data; no look-ahead |
 | `test_data_cli.py`, `test_statistical.py` | schema violations, CLI end to end, coverage on out-of-sample seeds, monotone calibration curve |
 | `test_nse.py` | NSE parsing (term sheets, GOI descriptors), no look-ahead in real snapshots, curve pooling halves jitter, single-rating guard, one real day end to end |
+| `test_rolling_origin.py` | as-of-day truncation has no look-ahead, switched-off factor = fitting without it, print band is rolling-origin calibrated, age strata fall back to parent class |

@@ -15,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 
 from .baseline import last_trade, matrix_pricing
-from .engine import CLASSES, Valuation, info_class, intervals
+from .engine import CLASSES, Valuation, calib_class, info_class, intervals
 from .pricing import clean_from_spread
 
 LEVELS = (0.5, 0.8, 0.9, 0.95)
@@ -36,6 +36,7 @@ def evaluate(val: Valuation, alpha: float = 0.10) -> dict:
     t_spread = np.array([md.truth[b.isin][0] for b in md.bonds])
     t_price = np.array([md.truth[b.isin][1] for b in md.bonds])
     cls = info_class(prep, core.used)
+    ckey = calib_class(prep, core.used)
     mu = core.mean
     sd = np.sqrt(core.var)
     nsd = core.noise.sd(prep.size)
@@ -68,8 +69,8 @@ def evaluate(val: Valuation, alpha: float = 0.10) -> dict:
         calib = {}
         for lv in LEVELS:
             a = 1 - lv
-            q = np.array([cal.q(c, a) for c in cls[m]])
-            kap = np.array([cal.kappa(c) for c in cls[m]])
+            q = np.array([cal.q(c, a) for c in ckey[m]])
+            kap = np.array([cal.kappa(c) for c in ckey[m]])
             (lo, hi), _ = intervals(mu[m], sd[m], nsd[m], core.common_var[m], q, kap, a)
             p_hi = clean_from_spread(cf.subset(np.nonzero(m)[0]), curve, lo / 1e4)
             p_lo = clean_from_spread(cf.subset(np.nonzero(m)[0]), curve, hi / 1e4)

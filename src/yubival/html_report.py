@@ -373,10 +373,12 @@ def build(out: Path, version: str, explorer: str = "base") -> Path:
                          f"{o['n']:,} prints that actually happen that day are scored. Model error {o['mae_bp']['model']:.1f} bp "
                          f"vs {o['mae_bp']['last']:.1f} bp for last print and {o['mae_bp']['matrix']:.1f} bp for matrix pricing. "
                          "Rows with fewer than 20 prints are left out of the chart."),
-                "lim": ("Reading this honestly: coverage is above 90% (bands are conservative), most of all for bonds that "
-                        "printed in the last two days, because the band does not yet condition on print age. NSE publishes no "
-                        "ratings or issue sizes, so every bond gets one placeholder rating and credit is learned from the "
-                        "issuer and bond effects; the risk-free curve uses the thin NSE G-sec slice, pooled over 20 days.")}
+                "lim": ("How the band is calibrated: the model is re-run as of each of the last 5 days and predicts that day's "
+                        "actual prints (rolling origin), so the scores contain real market moves; they are split by the age of "
+                        "the bond's last print. The same validation picks the factor set. Each test day's market move is one "
+                        "shared draw, so single days swing around the average. NSE publishes no ratings or issue sizes, so every "
+                        "bond gets one placeholder rating; the risk-free curve uses NSE's thin G-sec slice, pooled as 20-day "
+                        "median yields.")}
         tiles.append({"v": f"{(1 - o['mae_bp']['model'] / o['mae_bp']['last']) * 100:.0f}% lower",
                       "l": f"error than last-print pricing on {o['n']:,} real NSE prints"})
     data = {"real": real, "tiles": tiles, "scen": scen, "calib": calib, "bonds": bonds, "perf": perf, "state": state}

@@ -48,6 +48,8 @@ class FactorPath:
     phi: float  # quasi-likelihood dispersion applied to C
     D: int
     recent_vol_mult: float = 1.0  # fitted variance multiplier of the last ``recent`` days
+    neg2ll: float = float("nan")  # REML criterion at the optimum (for factor selection)
+    n_obs: int = 0  # prints that carried time information
 
     def loading(self, spread_level: np.ndarray, score: np.ndarray) -> np.ndarray:
         return loading(spread_level, score, self.s_ref)
@@ -81,6 +83,26 @@ def loading(spread_level: np.ndarray, score: np.ndarray, s_ref: float) -> np.nda
     return np.column_stack([np.ones_like(s), s / s_ref, z])
 
 
+def _expand(p: FactorPath, active: np.ndarray) -> FactorPath:
+    """Re-insert switched-off factors as identically zero (q = 0, no posterior mass)."""
+    from dataclasses import replace
+
+    K, m = active.size, max(p.D - 1, 0)
+    F = np.zeros((K, p.D))
+    F[active] = p.F[:active.sum()] if p.F.shape[0] >= active.sum() else 0.0
+    idx = np.concatenate([np.arange(kk * m, (kk + 1) * m) for kk in np.nonzero(active)[0]]) if m else np.zeros(0, int)
+    C = np.zeros((K * m, K * m))
+    if p.C.shape[0] == idx.size:
+        C[np.ix_(idx, idx)] = p.C
+    Cc = np.zeros((K, K))
+    if p.C_common.shape[0] == active.sum():
+        Cc[np.ix_(active, active)] = p.C_common
+    q = np.zeros(K)
+    if p.q.size == active.sum():
+        q[active] = p.q
+    return replace(p, F=F, C=C, C_common=Cc, q=q)
+
+
 def flat_path(D: int, s_ref: float = 100.0) -> FactorPath:
     m = max(D - 1, 0)
     return FactorPath(np.zeros((K_FACTORS, D)), np.zeros((K_FACTORS * m, K_FACTORS * m)),
@@ -106,6 +128,11 @@ def fit_factors(bond: np.ndarray, day: np.ndarray, y: np.ndarray, r: np.ndarray,
     m = D - 1
     if D < 3 or bond.size < 5:
         return flat_path(D, s_ref)
+    active = np.any(f != 0, axis=0)
+    if not active.all():  # switched-off factors carry no information: fit without them
+        sub = fit_factors(bond, day, y, r, f[:, active], D, s_ref, q_bounds,
+                          None if q0 is None else np.asarray(q0)[active], recent)
+        return _expand(sub, active)
     ub, bi = np.unique(bond, return_inverse=True)
     days_per_bond = np.zeros((ub.size, D), bool)
     days_per_bond[bi, day] = True
@@ -135,13 +162,15 @@ def fit_factors(bond: np.ndarray, day: np.ndarray, y: np.ndarray, r: np.ndarray,
     n_recent = min(recent, m)
     is_recent = np.arange(m) >= m - n_recent  # increment index (k -> k+1)
 
+    Delta = _increments(m)
+    A_old = Delta.T @ (Delta * (~is_recent)[:, None])  # precision pieces of a random walk with
+    A_new = Delta.T @ (Delta * is_recent[:, None])  # variance q (older) and q*exp(eta) (recent)
+
     def prior(theta: np.ndarray) -> np.ndarray:
         logq, eta = theta[:k], theta[k]
         P = np.zeros((k * m, k * m))
         for kk in range(k):
-            inc_var = np.exp(logq[kk] + eta * is_recent)
-            Delta = _increments(m)
-            P[kk * m:(kk + 1) * m, kk * m:(kk + 1) * m] = Delta.T @ (Delta / inc_var[:, None])
+            P[kk * m:(kk + 1) * m, kk * m:(kk + 1) * m] = (A_old + A_new * np.exp(-eta)) * np.exp(-logq[kk])
         return P
 
     def neg2ll(theta: np.ndarray) -> float:
@@ -160,6 +189,7 @@ def fit_factors(bond: np.ndarray, day: np.ndarray, y: np.ndarray, r: np.ndarray,
                    options={"xatol": 2e-2, "fatol": 1e-2, "maxiter": 90 if q0 is not None else 300,
                             "initial_simplex": x0 + np.vstack([np.zeros(k + 1), 0.3 * np.eye(k + 1)])})
     theta = np.clip(res.x, lo_b, hi_b)
+    crit = neg2ll(theta)
     logq = theta[:k]
     c = cho_factor(Hd + prior(theta), lower=True, check_finite=False)
     x = cho_solve(c, g, check_finite=False)
@@ -192,7 +222,7 @@ def fit_factors(bond: np.ndarray, day: np.ndarray, y: np.ndarray, r: np.ndarray,
     Cc = (V * np.clip(ev, 0, None)) @ V.T
     F = np.zeros((k, D))
     F[:, :m] = Fv
-    return FactorPath(F, C, Cc, np.exp(logq), s_ref, int(nb), phi, D, float(np.exp(theta[k])))
+    return FactorPath(F, C, Cc, np.exp(logq), s_ref, int(nb), phi, D, float(np.exp(theta[k])), crit, int(b.size))
 
 
 def bond_filter(b: np.ndarray, d: np.ndarray, y: np.ndarray, r: np.ndarray, q: float,

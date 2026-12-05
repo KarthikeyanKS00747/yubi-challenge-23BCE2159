@@ -127,41 +127,43 @@ def _gsec_days(raw: Path) -> dict[dt.date, dict[str, tuple[Bond, float]]]:
     return out
 
 
-def load_gsec(raw: Path, window: int = GSEC_POOL_DAYS) -> dict[dt.date, tuple[list[Bond], np.ndarray]]:
-    """Daily G-sec quote sets for the curve, pooled over the last ``window`` trading days (20: common jitter of corporate spreads 31bp sd unpooled -> 14 (5d) -> 10 (10d) -> 7 (20d)).
+def load_gsec(raw: Path, window: int = GSEC_POOL_DAYS, stat: str = "median") -> dict[dt.date, tuple[list[Bond], np.ndarray]]:
+    """Daily G-sec quote sets for the risk-free curve, robust to NSE's thin, noisy G-sec slice.
 
-    NSE's settlement report holds only a thin slice of G-sec trading (median ~8 GOI bonds a day),
-    and a fresh NSS fit on so few prints jitters by 20-40bp a day: pure noise that would be
-    mistaken for market moves. Each bond's latest print in the window is carried to day t at
-    constant yield, and prints whose yield is far off the pooled fit are dropped before refitting.
+    NSE's settlement report has ~8 GOI bonds a day, and single trades are often off-market: the
+    same bond can print 80bp away from its yield the day before and the day after. A fresh NSS
+    fit per day therefore jumps by 20-40bp, and every corporate spread jumps with it. Here each
+    bond's quote on day t is the **median** of its yields over the last ``window`` trading days
+    (``stat="latest"`` uses its most recent print instead), carried to t at constant yield; bonds
+    far off the pooled fit are then trimmed. See ``reports/realdata.md`` for the jitter study.
     """
     from .curve import NSSCurve, fit_nss
 
     flat = NSSCurve(0.0, 0.0, 0.0, 0.0, 1.0, 5.0)  # zero curve = 0, so a Z-spread is a flat cc yield
     days = _gsec_days(raw)
     cal = sorted(days)
+    ylds: dict[dt.date, dict[str, float]] = {}
+    for d in cal:
+        isins = sorted(days[d])
+        bl = [days[d][i][0] for i in isins]
+        cf = CashflowMatrix.build(bl, d)
+        y = spread_from_dirty(cf, flat, np.array([days[d][i][1] for i in isins]) + cf.accrued)
+        ylds[d] = {i: float(v) for i, v in zip(isins, y) if np.isfinite(v)}
     out = {}
     for k, t in enumerate(cal):
-        latest: dict[str, tuple[dt.date, Bond, float]] = {}
-        for d in cal[max(0, k - window + 1):k + 1]:  # later days overwrite earlier
-            for isin, (b, px) in days[d].items():
-                latest[isin] = (d, b, px)
-        bonds, prices = [], []
-        for isin in sorted(latest):
-            d, b, px = latest[isin]
-            if (b.maturity - t).days < 180:
-                continue
-            c0 = CashflowMatrix.build([b], d)
-            y = spread_from_dirty(c0, flat, np.array([px]) + c0.accrued)
-            if not np.isfinite(y[0]):
-                continue
-            c1 = CashflowMatrix.build([b], t)
-            bonds.append(b)
-            prices.append(float((dirty_from_spread(c1, flat, y) - c1.accrued)[0]))
-        if len(bonds) < MIN_GSEC_PER_DAY:
+        obs: dict[str, list[float]] = defaultdict(list)
+        bond_of: dict[str, Bond] = {}
+        for d in cal[max(0, k - window + 1):k + 1]:  # chronological, so obs[-1] is the latest
+            for isin, y in ylds[d].items():
+                obs[isin].append(y)
+                bond_of[isin] = days[d][isin][0]
+        isins = [i for i in sorted(obs) if (bond_of[i].maturity - t).days >= 180]
+        if len(isins) < MIN_GSEC_PER_DAY:
             continue
-        prices = np.array(prices)
+        bonds = [bond_of[i] for i in isins]
+        y = np.array([float(np.median(obs[i])) if stat == "median" else obs[i][-1] for i in isins])
         cf = CashflowMatrix.build(bonds, t)
+        prices = dirty_from_spread(cf, flat, y) - cf.accrued
 
         def _fit(keep: np.ndarray) -> NSSCurve:
             sub = cf.subset(keep)
@@ -291,7 +293,7 @@ def render(res: dict) -> str:
             m = g["mae_bp"]
             lines.append(f"| {c} | {g['n']} | {g['coverage'] * 100:.1f}% | {g['width_bp']:.0f} | "
                          f"{m['model']:.1f} | {m['last']:.1f} | {m['matrix']:.1f} |")
-    lines += ["", "Own-print bonds by age of their last print (the band does not yet condition on age):", "",
+    lines += ["", "Own-print bonds by age of their last print (the band is calibrated per age stratum):", "",
               "| last print | prints | coverage | MAE model | MAE last print |", "|---|---:|---:|---:|---:|"]
     for lab, g in res["by_age"].items():
         if g.get("n"):
@@ -303,5 +305,6 @@ def render(res: dict) -> str:
         if d.get("n"):
             lines.append(f"| {d['date']} | {d['n_bonds']} | {d['n']} | {d['coverage'] * 100:.1f}% | "
                          f"{d['mae_bp']['model']:.1f} | {d['mae_bp']['last']:.1f} |")
-    lines += ["", "Limitations: NSE publishes no ratings (one placeholder rating for all bonds) and no issue sizes."]
+    lines += ["", "Limitations: NSE publishes no ratings (one placeholder rating for all bonds) and no issue sizes; "
+              "each test day's market move is one shared draw, so single-day coverage swings around the average."]
     return "\n".join(lines) + "\n"

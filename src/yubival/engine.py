@@ -38,6 +38,11 @@ from .noise import NoiseModel, estimate_drift, estimate_noise
 from .pricing import CashflowMatrix, clean_from_spread, spread_duration, spread_from_dirty, yield_cc
 
 CLASSES = ("OWN", "ISSUER", "NONE")
+# Own-print bonds are calibrated per information age: business days between the bond's
+# latest print and the valuation date. In calibration the same quantity is the gap between
+# the hidden print and the bond's previous print, so scores and predictions are matched.
+AGE_EDGES = (3, 10)
+AGE_LABELS = ("1-2d", "3-9d", "10+d")
 MIN_PRINTS = 30
 
 
@@ -49,6 +54,7 @@ class EngineConfig:
     n_passes: int = 2
     outlier_z: float = 5.0
     seed: int = 0
+    next_origins: int = 5  # rolling origins (last market days) for factor selection + print band
 
 
 @dataclass
@@ -89,6 +95,7 @@ class CoreFit:
     path: FactorPath
     obs_index: np.ndarray
     common_var: np.ndarray  # per bond: roll-forward error variance shared by all print days
+    factors: np.ndarray = field(default_factory=lambda: np.ones(3))  # active-factor mask
 
 
 @dataclass
@@ -99,6 +106,7 @@ class Valuation:
     prep: Prepared
     timings: dict[str, float] = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
+    print_calibrator: MondrianCalibrator | None = None  # rolling-origin next-print scores
 
 
 def issuer_score(notch: np.ndarray | float) -> np.ndarray:
@@ -179,7 +187,7 @@ def _bond_level(prep: Prepared, used: np.ndarray, fallback: np.ndarray | None = 
 
 
 def fit_core(prep: Prepared, mask: np.ndarray, cfg: EngineConfig, init: tuple[float, float, float] | None = None,
-             q0: np.ndarray | None = None) -> CoreFit:
+             q0: np.ndarray | None = None, factors: np.ndarray | None = None) -> CoreFit:
     """Fit on prints where ``mask`` is True. Pure function of (prep, mask, cfg).
 
     pass 0 uses every masked print; later passes drop prints whose robust z-score
@@ -194,10 +202,11 @@ def fit_core(prep: Prepared, mask: np.ndarray, cfg: EngineConfig, init: tuple[fl
     noise = estimate_noise(b[used], d[used], s[used], prep.size, max_gap=3)
     drift = 0.25
     init = init or (float(np.log(900.0)), float(np.log(100.0)), 0.0)
+    fm = np.ones(3) if factors is None else np.asarray(factors, float)
     for p in range(cfg.n_passes):
         nvar_t = noise.sd(prep.size[b]) ** 2
         lvl = _bond_level(prep, used, fallback=None)
-        f = loading(np.where(np.isfinite(lvl[b]), lvl[b], S_REF), _tilt_score(prep)[b], S_REF)
+        f = loading(np.where(np.isfinite(lvl[b]), lvl[b], S_REF), _tilt_score(prep)[b], S_REF) * fm
         path = fit_factors(b[used], d[used], s[used], (nvar_t + drift * D / 4.0)[used], f[used], D, S_REF, q0=q0)
         q0 = path.q
         shift = path.shift(f, d)
@@ -219,8 +228,8 @@ def fit_core(prep: Prepared, mask: np.ndarray, cfg: EngineConfig, init: tuple[fl
         if p < cfg.n_passes - 1:
             z = np.abs(s_adj - mean[b]) / np.sqrt(nvar_t + svar + drift * age + var[b])
             used = mask & (z <= cfg.outlier_z)
-    common = path.common_var(loading(np.where(np.isfinite(lvl), lvl, mean), _tilt_score(prep), S_REF))
-    return CoreFit(mean, var, used, s_adj, svar, noise, drift, hier, predictor, path, obs_index, common)
+    common = path.common_var(loading(np.where(np.isfinite(lvl), lvl, mean), _tilt_score(prep), S_REF) * fm)
+    return CoreFit(mean, var, used, s_adj, svar, noise, drift, hier, predictor, path, obs_index, common, fm)
 
 
 def intervals(mu: np.ndarray, sd: np.ndarray, noise_sd: np.ndarray, common_var: np.ndarray,
@@ -245,12 +254,91 @@ def intervals(mu: np.ndarray, sd: np.ndarray, noise_sd: np.ndarray, common_var: 
     return (mu - h_fair, mu + h_fair), (mu - h_print, mu + h_print)
 
 
+def age_bucket(age: int) -> str:
+    return AGE_LABELS[int(np.searchsorted(AGE_EDGES, age, side="right"))]
+
+
+def calib_class(prep: Prepared, used: np.ndarray) -> np.ndarray:
+    """Calibration key per bond: the information class, with own-print bonds split by age."""
+    cls = info_class(prep, used)
+    last = np.full(len(prep.md.bonds), -1)
+    np.maximum.at(last, prep.t_bond[used], prep.t_day[used])
+    return np.array([f"OWN|{age_bucket(prep.D - 1 - last[i])}" if c == "OWN" else str(c)
+                     for i, c in enumerate(cls)], dtype=object)
+
+
 def info_class(prep: Prepared, used: np.ndarray) -> np.ndarray:
     n = len(prep.md.bonds)
     own = np.bincount(prep.t_bond[used], minlength=n) > 0
     iss_has = np.zeros(prep.issuer.max() + 1, bool)
     iss_has[prep.issuer[own]] = True
     return np.where(own, "OWN", np.where(iss_has[prep.issuer], "ISSUER", "NONE"))
+
+
+FACTOR_SETS = {"parallel+dts+tilt": (1.0, 1.0, 1.0), "parallel": (1.0, 0.0, 0.0)}
+SELECT_MARGIN = 0.02  # the parsimonious set must cut next-day error by >= 2% to be chosen
+
+
+def truncate(prep: Prepared, o: int) -> Prepared:
+    """The snapshot as it stood at the close of market day ``o``, before that day's corporate
+    prints: curves up to o, prints strictly before o. Used for rolling-origin validation."""
+    from dataclasses import replace
+
+    vd = prep.calendar[o]
+    keep = prep.t_day < o
+    bonds = prep.md.bonds
+    cf0 = CashflowMatrix.build(bonds, vd)
+    return replace(prep, md=replace(prep.md, valuation_date=vd), calendar=prep.calendar[:o + 1],
+                   curves={d: prep.curves[d] for d in prep.calendar[:o + 1]},
+                   t_day=prep.t_day[keep], t_bond=prep.t_bond[keep], t_spread=prep.t_spread[keep],
+                   X=FeatureSpace.from_bonds(bonds).design(bonds, vd), alive=cf0.alive.copy(), cf0=cf0)
+
+
+def next_day_scores(prep: Prepared, cfg: EngineConfig, factors: np.ndarray) -> dict:
+    """Rolling-origin validation: for each of the last ``cfg.next_origins`` market days o with
+    prints, fit on the snapshot as of o (prints before o only) and predict the prints of day o
+    for bonds that already had prints. Unlike the hold-out scores in ``calibrate``, these
+    errors contain the real market move of day o, so they calibrate the next-print band end to
+    end, and their size ranks candidate factor sets by out-of-sample accuracy."""
+    days_with = np.unique(prep.t_day)
+    origins = [int(o) for o in days_with[days_with >= max(prep.D - cfg.next_origins, 2)]]
+    scores, parts, ages, abs_err = [], [], [], []
+    init = q0 = None
+    for o in origins:
+        tp = truncate(prep, o)
+        if tp.t_day.size < MIN_PRINTS:
+            continue
+        # consecutive origins differ by one day of data: warm-start from the previous fit
+        fit = fit_core(tp, np.ones(tp.t_day.size, bool), cfg, init=init, q0=q0, factors=factors)
+        init, q0 = (fit.hier.theta_u, float(np.log(fit.hier.tau_e)), fit.hier.gamma), fit.path.q
+        last = np.full(len(prep.md.bonds), -1)
+        np.maximum.at(last, tp.t_bond[fit.used], tp.t_day[fit.used])
+        for j in np.nonzero(prep.t_day == o)[0]:
+            i = prep.t_bond[j]
+            if last[i] < 0 or not prep.alive[i]:
+                continue
+            nv = float(fit.noise.sd(prep.size[i]) ** 2)
+            scale = math.sqrt(fit.var[i] + nv + fit.common_var[i])
+            err = prep.t_spread[j] - fit.mean[i]
+            scores.append(abs(err) / scale)
+            parts.append((math.sqrt(fit.var[i]), math.sqrt(nv), math.sqrt(fit.common_var[i])))
+            ages.append(o - last[i])
+            abs_err.append(abs(err))
+    return {"scores": np.array(scores), "parts": np.array(parts).reshape(-1, 3), "ages": np.array(ages, int),
+            "mae_bp": float(np.mean(abs_err)) if abs_err else float("inf"), "n": len(scores), "origins": origins}
+
+
+def select_factors(prep: Prepared, cfg: EngineConfig) -> tuple[np.ndarray, dict, dict]:
+    """Choose the factor set with the lowest out-of-sample next-day error (time-series CV).
+
+    In-sample REML cannot do this: on real NSE data it prefers the DTS factor by a huge
+    likelihood margin because DTS soaks up level-dependent idiosyncratic drift, yet next-day
+    predictions get worse and the band explodes. Prediction is the criterion that matters."""
+    res = {name: next_day_scores(prep, cfg, np.array(f)) for name, f in FACTOR_SETS.items()}
+    full, lean = res["parallel+dts+tilt"]["mae_bp"], res["parallel"]["mae_bp"]
+    # default to the full model (validated on the stress scenarios); switch only on a clear win
+    best = "parallel" if lean < (1 - SELECT_MARGIN) * full else "parallel+dts+tilt"
+    return np.array(FACTOR_SETS[best]), res[best], {k: v["mae_bp"] for k, v in res.items()} | {"selected": best}
 
 
 def calibrate(prep: Prepared, full: CoreFit, cfg: EngineConfig) -> tuple[MondrianCalibrator, dict]:
@@ -267,12 +355,14 @@ def calibrate(prep: Prepared, full: CoreFit, cfg: EngineConfig) -> tuple[Mondria
     diag = {}
     init = (full.hier.theta_u, float(np.log(full.hier.tau_e)), full.hier.gamma)
 
-    def score(fit: CoreFit, hidden: np.ndarray, bonds: np.ndarray) -> tuple[list[float], list[tuple]]:
-        out, parts = [], []
+    def score(fit: CoreFit, hidden: np.ndarray, bonds: np.ndarray) -> tuple[list[float], list[tuple], list[int]]:
+        out, parts, ages = [], [], []
         for i in bonds:
             h = hidden & (b == i) & (d == last_day[i])
             if not h.any():
                 continue
+            seen = used & ~hidden & (b == i)
+            ages.append(int(last_day[i] - d[seen].max()) if seen.any() else -1)
             nv = fit.noise.sd(prep.size[i]) ** 2 / h.sum()
             # roll error (excluding the common part, which cancels here) + bond drift
             # between the target's day and the valuation date
@@ -281,16 +371,22 @@ def calibrate(prep: Prepared, full: CoreFit, cfg: EngineConfig) -> tuple[Mondria
             scale = math.sqrt(fit.var[i] + nv + rv)
             out.append(abs(target - fit.mean[i]) / scale)
             parts.append((math.sqrt(fit.var[i]), math.sqrt(nv), math.sqrt(rv)))
-        return out, parts
+        return out, parts, ages
 
     def run(cls: str, units: np.ndarray, hide_fn, bonds_fn):
         if units.size == 0:
             return
         for fold in np.array_split(rng.permutation(units), min(cfg.n_folds, units.size)):
             hidden = hide_fn(fold)
-            fit = fit_core(prep, used & ~hidden, cfg, init, q0=full.path.q)
-            sc, parts = score(fit, hidden & used, bonds_fn(fold))
-            cal.add(cls, np.array(sc), np.array(parts))
+            fit = fit_core(prep, used & ~hidden, cfg, init, q0=full.path.q, factors=full.factors)
+            sc, parts, ages = score(fit, hidden & used, bonds_fn(fold))
+            sc, parts, ages = np.array(sc), np.array(parts).reshape(-1, 3), np.array(ages)
+            cal.add(cls, sc, parts)
+            if cls == "OWN":  # also file each score under its information-age stratum
+                for lab in AGE_LABELS:
+                    m = np.array([age_bucket(a) == lab for a in ages], bool) if ages.size else np.zeros(0, bool)
+                    if m.any():
+                        cal.add(f"OWN|{lab}", sc[m], parts[m])
         diag[cls] = int(units.size)
 
     # OWN: hide only the latest print date of bonds that have older prints too
@@ -307,22 +403,37 @@ def calibrate(prep: Prepared, full: CoreFit, cfg: EngineConfig) -> tuple[Mondria
     return cal, diag
 
 
-def assemble(prep: Prepared, core: CoreFit, cal: MondrianCalibrator, alpha: float) -> list[dict]:
+def assemble(prep: Prepared, core: CoreFit, cal: MondrianCalibrator, alpha: float,
+             pcal: MondrianCalibrator | None = None) -> list[dict]:
     md = prep.md
     vd = md.valuation_date
     curve = prep.curves[vd]
     cls = info_class(prep, core.used)
+    ckey = calib_class(prep, core.used)
     sd = np.sqrt(core.var)
-    q_cls = {c: cal.q(c, alpha) for c in CLASSES}
-    k_cls = {c: cal.kappa(c, alpha) for c in CLASSES}
-    q = np.array([q_cls[c] for c in cls])
-    kap = np.array([k_cls[c] for c in cls])
+    q_cls = {c: cal.q(c, alpha) for c in set(ckey)}
+    k_cls = {c: cal.kappa(c, alpha) for c in set(ckey)}
+    q = np.array([q_cls[c] for c in ckey])
+    kap = np.array([k_cls[c] for c in ckey])
     mu = core.mean
     cf = prep.cf0
     finite = np.isfinite(q) & np.isfinite(kap)
     nsd = core.noise.sd(prep.size)
     (lo, hi), (plo_s, phi_s) = intervals(mu, sd, nsd, core.common_var, np.where(finite, q, 0.0),
                                          np.where(finite, kap, 0.0), alpha)
+    # next-print band for own-print bonds: rolling-origin conformal (market move included)
+    last_ = np.full(len(md.bonds), -1)
+    np.maximum.at(last_, prep.t_bond[core.used], prep.t_day[core.used])
+    pkey = np.array([f"NEXT|{age_bucket(prep.D - 1 - last_[i])}" for i in range(len(md.bonds))], dtype=object)
+    psrc = np.array(["" for _ in range(len(md.bonds))], dtype=object)
+    if pcal is not None and pcal.counts():
+        own = (cls == "OWN") & finite
+        qn = {k: pcal.q(k, alpha) for k in set(pkey[own])}
+        for i in np.nonzero(own)[0]:
+            qi = qn[pkey[i]]
+            if np.isfinite(qi):
+                h = qi * math.sqrt(core.var[i] + nsd[i] ** 2 + core.common_var[i])
+                plo_s[i], phi_s[i], psrc[i] = mu[i] - h, mu[i] + h, pcal.source(pkey[i])
     sd = np.sqrt(core.var + core.common_var)
     clean = clean_from_spread(cf, curve, mu / 1e4)
     p_hi = clean_from_spread(cf, curve, lo / 1e4)  # lower spread -> higher price
@@ -342,7 +453,8 @@ def assemble(prep: Prepared, core: CoreFit, cal: MondrianCalibrator, alpha: floa
         rows.append(base | {
             "status": status,
             "info_class": str(cls[i]),
-            "calib_source": cal.source(str(cls[i])),
+            "calib_source": cal.source(str(ckey[i])),
+            "print_calib_source": str(psrc[i]) or cal.source(str(ckey[i])),
             "n_prints": int(n_tr[i]),
             "last_print_age_bd": int(prep.D - 1 - last[i]) if last[i] >= 0 else None,
             "spread_bp": float(mu[i]),
@@ -371,11 +483,19 @@ def value(md: MarketData, cfg: EngineConfig | None = None) -> Valuation:
     if prep.t_day.size < MIN_PRINTS:
         raise DataError(f"only {prep.t_day.size} usable corporate prints; need >= {MIN_PRINTS} to fit a market")
     t1 = time.perf_counter()
-    core = fit_core(prep, np.ones(prep.t_day.size, bool), cfg)
+    factors, nxt, sel = select_factors(prep, cfg)
+    core = fit_core(prep, np.ones(prep.t_day.size, bool), cfg, factors=factors)
     t2 = time.perf_counter()
     cal, diag = calibrate(prep, core, cfg)
+    pcal = MondrianCalibrator(noise_nu=core.noise.nu)
+    if nxt["n"]:
+        pcal.add("NEXT", nxt["scores"], nxt["parts"])
+        for lab in AGE_LABELS:
+            m = np.array([age_bucket(a) == lab for a in nxt["ages"]], bool)
+            if m.any():
+                pcal.add(f"NEXT|{lab}", nxt["scores"][m], nxt["parts"][m])
     t3 = time.perf_counter()
-    rows = assemble(prep, core, cal, cfg.alpha)
+    rows = assemble(prep, core, cal, cfg.alpha, pcal)
     t4 = time.perf_counter()
     diag |= {
         "n_bonds": len(md.bonds), "n_prints": int(len(md.trades)), "n_prints_invalid": prep.n_invalid,
@@ -383,13 +503,14 @@ def value(md: MarketData, cfg: EngineConfig | None = None) -> Valuation:
         "tau_bond_bp": math.sqrt(core.hier.tau_e), "noise_a_bp": core.noise.a, "noise_b_bp": core.noise.b,
         "drift_bp2_per_day": core.drift, "noise_tail_dof": core.noise.nu, "calib_scores": cal.counts(),
         "factor_q_bp2_per_day": dict(zip(("parallel", "dts_per_100bp", "rating_tilt"), map(float, core.path.q))),
+        "factor_selection_next_day_mae_bp": sel, "next_print_scores": pcal.counts(),
         "factor_dispersion_phi": core.path.phi, "recent_vol_multiplier": core.path.recent_vol_mult,
         "common_roll_sd_bp": {f"{lv}bp": float(np.sqrt(core.path.common_var(
-            loading(np.array([lv]), np.array([issuer_score(n)]), S_REF))[0])) for lv, n in ((50, 0), (150, 4), (400, 8))},
+            loading(np.array([lv]), np.array([issuer_score(n)]), S_REF) * core.factors)[0])) for lv, n in ((50, 0), (150, 4), (400, 8))},
     }
     timings = {"curves_and_spreads_s": t1 - t0, "core_fit_s": t2 - t1, "calibration_s": t3 - t2,
                "assemble_s": t4 - t3, "total_s": t4 - t0}
-    return Valuation(rows, cal, core, prep, timings, diag)
+    return Valuation(rows, cal, core, prep, timings, diag, pcal)
 
 
 def quote(val: Valuation, bonds: list[Bond]) -> list[dict]:
@@ -408,7 +529,8 @@ def quote(val: Valuation, bonds: list[Bond]) -> list[dict]:
     alpha = 0.10
     q = np.array([val.calibrator.q(c, alpha) for c in cls])
     kap = np.array([val.calibrator.kappa(c, alpha) for c in cls])
-    common = val.core.path.common_var(loading(mean, z_new if np.ptp(prep.z) > 1e-9 else 0.0 * z_new, S_REF))
+    common = val.core.path.common_var(loading(mean, z_new if np.ptp(prep.z) > 1e-9 else 0.0 * z_new, S_REF)
+                                      * val.core.factors)
     nsd = val.core.noise.sd(np.array([b.issue_size_cr or 300.0 for b in bonds]))
     (lo, hi), _ = intervals(mean, np.sqrt(var), nsd, common, q, kap, alpha)
     curve = prep.curves[vd]

@@ -48,27 +48,33 @@ class MondrianCalibrator:
             self.parts[cls] = np.vstack([self.parts.get(cls, np.zeros((0, 3))), p])
 
     def pooled(self) -> np.ndarray:
-        return np.concatenate(list(self.scores.values())) if self.scores else np.zeros(0)
+        """All scores of the top-level classes (strata are subsets, so they are not counted twice)."""
+        top = [v for k, v in self.scores.items() if "|" not in k]
+        return np.concatenate(top) if top else np.zeros(0)
 
     def source(self, cls: str) -> str:
-        """Which score set a class is calibrated from (its own, or pooled if thin)."""
-        return cls if self.scores.get(cls, np.zeros(0)).size >= MIN_CLASS_SCORES else "POOLED"
+        """Which score set a class is calibrated from: its own; if thin, its parent class
+        (``"OWN|1-2d"`` -> ``"OWN"``); if that is thin too, all scores pooled."""
+        for key in (cls, cls.split("|")[0]):
+            if self.scores.get(key, np.zeros(0)).size >= MIN_CLASS_SCORES:
+                return key
+        return "POOLED"
 
     def q(self, cls: str, alpha: float) -> float:
         src = self.source(cls)
-        return conformal_quantile(self.scores[cls] if src == cls else self.pooled(), alpha)
+        return conformal_quantile(self.scores[src] if src != "POOLED" else self.pooled(), alpha)
 
     def kappa(self, cls: str, alpha: float | None = None) -> float:
         """Deconvolved fair-value scale for a class (pooled if the class is thin).
         Fitted across coverage levels, so it does not depend on ``alpha``."""
         src = self.source(cls)
-        if src == cls:
-            parts = self.parts.get(cls, np.zeros((0, 3)))
+        if src != "POOLED":
+            parts = self.parts.get(src, np.zeros((0, 3)))
         else:
-            parts = np.vstack(list(self.parts.values())) if self.parts else np.zeros((0, 3))
+            parts = np.vstack([v for k, v in self.parts.items() if "|" not in k]) if self.parts else np.zeros((0, 3))
         key = src
         if key not in self._kcache:
-            sc = self.scores[cls] if src == cls else self.pooled()
+            sc = self.scores[src] if src != "POOLED" else self.pooled()
             ok = parts.shape[0] == sc.size and sc.size > 0
             self._kcache[key] = deconvolved_scale(sc, parts, self.noise_nu) if ok else float("inf")
         return self._kcache[key]
