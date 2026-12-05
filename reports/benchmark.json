@@ -1,0 +1,55 @@
+{
+  "pricing_kernel": {
+    "bonds": 1224,
+    "vectorised_ms": 1.5589879999424738,
+    "scalar_loop_ms": 147.93398639911177,
+    "speedup_x": 94.89103598268267,
+    "bonds_per_sec": 785124.7091351346
+  },
+  "zspread_solver": {
+    "bonds": 1224,
+    "ms": 6.481599800008553,
+    "solves_per_sec": 188842.26699685853,
+    "max_roundtrip_err_bp": 4.3318744424869493e-07
+  },
+  "end_to_end_s": {
+    "curves_and_spreads_s": 1.576321834999817,
+    "core_fit_s": 0.2953164770001422,
+    "calibration_s": 3.606508818999828,
+    "assemble_s": 0.3253207460002159,
+    "total_s": 5.803467877000003
+  },
+  "quote_latency": {
+    "p50_ms": 0.38844800019433023,
+    "p95_ms": 0.5766261000871961,
+    "p99_ms": 0.7216803501069076,
+    "mean_ms": 0.4099976549855455
+  },
+  "quote_batch_200_ms": 8.415633999902639,
+  "scaling": {
+    "x1": {
+      "bonds": 1224,
+      "prints": 4707,
+      "total_s": 5.770561250000355,
+      "stages_s": {
+        "curves_and_spreads_s": 1.5564420819996485,
+        "core_fit_s": 0.27983044200027507,
+        "calibration_s": 3.620984227000008,
+        "assemble_s": 0.313116890999936,
+        "total_s": 5.770373641999868
+      }
+    },
+    "x3": {
+      "bonds": 3609,
+      "prints": 14053,
+      "total_s": 10.333051808000164,
+      "stages_s": {
+        "curves_and_spreads_s": 2.011079708000125,
+        "core_fit_s": 0.5931591559997287,
+        "calibration_s": 6.631417576000331,
+        "assemble_s": 1.096368418000111,
+        "total_s": 10.332024858000295
+      }
+    }
+  }
+}
